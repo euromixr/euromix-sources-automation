@@ -140,8 +140,12 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 // Hydration helpers: תרגום + תקציר + תמונה
 // ==========================================
 
+// A 429 means the unofficial Google endpoint is rate-limiting this run. Keep
+// the breaker in memory so no later article can be persisted with partial text.
+let translationCircuitOpen = false;
+
 async function translateText(text, targetLang) {
-    if (!text) return '';
+    if (!text || translationCircuitOpen) return '';
     try {
         const res = await axios.get('https://translate.googleapis.com/translate_a/single', {
             params: { client: 'gtx', sl: 'auto', tl: targetLang, dt: 't', q: text },
@@ -153,6 +157,10 @@ async function translateText(text, targetLang) {
             return json[0].map(part => (Array.isArray(part) ? part[0] : '')).join('').trim();
         }
     } catch (e) {
+        if (e.response?.status === 429) {
+            translationCircuitOpen = true;
+            console.warn('⚠️ Google Translate returned 429; translation circuit is open for the rest of this run.');
+        }
         console.warn(`⚠️ Translate(${targetLang}) failed for "${String(text).substring(0, 40)}...": ${e.message}`);
     }
     return '';
@@ -232,7 +240,7 @@ async function fetchPageMeta(url) {
 
         return {
             img: rawImg ? makeAbsoluteUrl(rawImg, url) : '',
-            description: bestDescription.substring(0, 500),
+            description: bestDescription.substring(0, 600),
             title: decode(ogTitleMatch && ogTitleMatch[1]),
             ok: true
         };
@@ -245,30 +253,56 @@ async function fetchPageMeta(url) {
         return { img: '', description: '', title: '', ok: false };
     }
 }
+function sourceLanguage(text) {
+    const value = String(text || '');
+    if (!value) return '';
+    if (/[\u0590-\u05FF]/.test(value)) return 'he';
+    if (/[A-Za-z]/.test(value)) return 'en';
+    return '';
+}
+
 async function hydrateArticle(article) {
     const meta = await fetchPageMeta(article.link);
     await sleep(200);
 
-    const baseTitle = meta.title || article.title || '';
-    const baseSnippet = meta.description || article.snippet || '';
+    const sourceTitle = String(meta.title || '').trim();
+    const sourceSummary = String(meta.description || '').trim().substring(0, 600);
+    const sourceImg = String(meta.img || '').trim();
+    if (!meta.ok || !sourceTitle || !sourceSummary || !sourceImg) {
+        throw new Error('source page did not provide title, summary, and image');
+    }
 
-    const [titleHe, titleEn, snippetHe, snippetEn] = await Promise.all([
-        translateText(baseTitle, 'he'),
-        translateText(baseTitle, 'en'),
-        translateText(baseSnippet, 'he'),
-        translateText(baseSnippet, 'en'),
-    ]);
+    const titleLang = sourceLanguage(sourceTitle);
+    const summaryLang = sourceLanguage(sourceSummary);
+    if (!titleLang || !summaryLang) {
+        throw new Error('could not identify source language');
+    }
+
+    // Translate serially to avoid request bursts. Source-language values are
+    // reused, eliminating needless Google calls in that direction.
+    const titleHe = titleLang === 'he' ? sourceTitle : await translateText(sourceTitle, 'he');
+    const titleEn = titleLang === 'en' ? sourceTitle : await translateText(sourceTitle, 'en');
+    const summaryHe = summaryLang === 'he' ? sourceSummary : await translateText(sourceSummary, 'he');
+    const summaryEn = summaryLang === 'en' ? sourceSummary : await translateText(sourceSummary, 'en');
+
+    if (translationCircuitOpen || !titleHe || !titleEn || !summaryHe || !summaryEn) {
+        throw new Error(translationCircuitOpen ? 'translation circuit is open' : 'translation incomplete');
+    }
 
     return {
         ...article,
-        title: baseTitle || article.title,
-        snippet: baseSnippet || article.snippet,
-        img: meta.img || article.img || '',
-        titleHe: titleHe || '',
-        titleEn: titleEn || '',
-        snippetHe: snippetHe || '',
-        snippetEn: snippetEn || '',
-        autoTranslated: !!((titleHe && titleEn) && (snippetHe || snippetEn)),
+        title: sourceTitle,
+        snippet: sourceSummary,
+        img: sourceImg,
+        sourceSummary,
+        titleHe,
+        titleEn,
+        snippetHe: summaryHe,
+        snippetEn: summaryEn,
+        summaryHe,
+        summaryEn,
+        translationComplete: true,
+        autoTranslated: true,
     };
 }
 
@@ -277,7 +311,7 @@ async function hydrateArticlesBatch(articles) {
     const rest = articles.slice(MAX_HYDRATE_PER_RUN);
 
     if (rest.length > 0) {
-        console.log(`ℹ️ Hydrating first ${toHydrate.length} articles this run, ${rest.length} will be saved without hydration and picked up later.`);
+        console.log(`ℹ️ Hydrating first ${toHydrate.length} articles this run; ${rest.length} deferred candidates will wait for the next run.`);
     }
 
     const hydrated = [];
@@ -289,13 +323,17 @@ async function hydrateArticlesBatch(articles) {
             hydrated.push(h);
         } catch (e) {
             console.warn(`   ⚠️ Hydration failed for ${article.link}: ${e.message}`);
-            hydrated.push(article);
+        }
+        if (translationCircuitOpen) {
+            console.warn('⚠️ Stopping hydration because the translation circuit is open. Remaining candidates are deferred.');
+            break;
         }
         await sleep(HYDRATE_DELAY_MS);
     }
 
-    // כתבות שלא הגיעו ל-hydration בריצה זו - נשמרות כמו שהן (ייעברו hydration בריצה הבאה, אם תרצה להוסיף לוגיקה כזו בעתיד)
-    return [...hydrated, ...rest];
+    // Failures and deferred candidates deliberately return no record. They have
+    // no persistence side effect and will be rediscovered in a later run.
+    return hydrated;
 }
 
 async function run() {
@@ -437,11 +475,10 @@ async function run() {
         // ==========================================
         // Hydration: תרגום + תקציר + תמונה עבור כתבות חדשות
         // ==========================================
-        // מאחדים את קבוצת ה-links החדשים (union בין Firestore ל-WordPress) כדי לא לבצע hydration כפול
-        const allNewLinksMap = new Map();
-        newArticles.forEach(a => allNewLinksMap.set(a.link, a));
-        newWPArticles.forEach(a => { if (!allNewLinksMap.has(a.link)) allNewLinksMap.set(a.link, a); });
-        const allNewUnique = Array.from(allNewLinksMap.values());
+        // A candidate must be new in both stores. Existing articles receive no
+        // enrichment and no article writes.
+        const newWPLinks = new Set(newWPArticles.map(a => a.link));
+        const allNewUnique = newArticles.filter(a => newWPLinks.has(a.link));
 
         let hydratedMap = new Map();
         if (allNewUnique.length > 0) {
@@ -453,15 +490,16 @@ async function run() {
             console.log("👌 No new unique articles to hydrate.");
         }
 
-        const hydrate = (article) => hydratedMap.get(article.link) || article;
+        const completedFirestoreArticles = newArticles.map(article => hydratedMap.get(article.link)).filter(Boolean);
+        const completedWordPressArticles = newWPArticles.map(article => hydratedMap.get(article.link)).filter(Boolean);
+        console.log(`✅ Quality gate passed for ${hydratedMap.size} articles; incomplete and deferred candidates will not be written.`);
 
         // ==========================================
         // שמירה ל-Firestore
         // ==========================================
-        if (newArticles.length > 0) {
+        if (completedFirestoreArticles.length > 0) {
             const batch = db.batch();
-            newArticles.forEach(article => {
-                const finalArticle = hydrate(article);
+            completedFirestoreArticles.forEach(finalArticle => {
                 const docRef = articlesCollection.doc();
                 batch.set(docRef, {
                     ...finalArticle,
@@ -471,8 +509,8 @@ async function run() {
                     publishedSite: false,
                     publishedSocialHe: false,
                     publishedSocialEn: false,
-                    translationComplete: false,
-                    autoTranslated: !!finalArticle.autoTranslated,
+                    translationComplete: true,
+                    autoTranslated: true,
                     assignedTo: null,
                     isCustom: false,
                     hasCountedWriting: false,
@@ -480,18 +518,17 @@ async function run() {
                 });
             });
             await batch.commit();
-            console.log(`💾 Saved ${newArticles.length} hydrated articles to Firestore.`);
+            console.log(`💾 Saved ${completedFirestoreArticles.length} complete articles to Firestore.`);
         } else {
-            console.log("👌 No new articles for Firestore.");
+            console.log("👌 No complete new articles for Firestore.");
         }
 
         // ==========================================
         // שמירה ל-WordPress Custom DB Table
         // ==========================================
-        if (newWPArticles.length > 0) {
+        if (completedWordPressArticles.length > 0) {
             let wpSavedCount = 0;
-            for (const article of newWPArticles) {
-                const finalArticle = hydrate(article);
+            for (const finalArticle of completedWordPressArticles) {
                 try {
                     const res = await axios.post(`${WP_API_ROOT}/euromix/v1/import-source-item`, {
                         ...finalArticle,
@@ -500,8 +537,8 @@ async function run() {
                         publishedSite: false,
                         publishedSocialHe: false,
                         publishedSocialEn: false,
-                        translationComplete: false,
-                        autoTranslated: !!finalArticle.autoTranslated,
+                        translationComplete: true,
+                        autoTranslated: true,
                         assignedTo: null,
                         isCustom: false,
                         hasCountedWriting: false,
@@ -528,7 +565,7 @@ async function run() {
                 });
             } catch (e) {}
         } else {
-            console.log("👌 No new articles for WordPress Database.");
+            console.log("👌 No complete new articles for WordPress Database.");
         }
 
         // ביצוע ניקוי חכם מקורי (Firestore)

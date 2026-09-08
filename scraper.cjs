@@ -1,6 +1,7 @@
 const admin = require("firebase-admin");
 const axios = require('axios');
 const Parser = require('rss-parser');
+const { extract, usable } = require('./content-extractor.cjs');
 
 const APP_ID = 'euromix-pro-v4-wp';
 const MAX_AGE_HOURS = 24;           // 24 שעות ייבוא
@@ -203,47 +204,7 @@ async function fetchPageMeta(url) {
         });
         const html = String(res.data || '');
 
-        const decode = (s) => String(s || '')
-            .replace(/&quot;|&#34;/g, '"')
-            .replace(/&amp;|&#38;/g, '&')
-            .replace(/&nbsp;|&#160;/g, ' ')
-            .replace(/&#39;|&apos;/g, "'")
-            .replace(/\s+/g, ' ')
-            .trim();
-
-        const ogImageMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)
-            || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
-        const twImageMatch = html.match(/<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i);
-        const anyImgMatch = html.match(/<img[^>]+src=["']([^"']+)["']/i);
-        const rawImg = (ogImageMatch && ogImageMatch[1]) || (twImageMatch && twImageMatch[1]) || (anyImgMatch && anyImgMatch[1]) || '';
-
-        const ogDescMatch = html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)
-            || html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
-        const ogTitleMatch = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
-            || html.match(/<title>([^<]+)<\/title>/i);
-
-        // NEW: חילוץ פסקאות מלאות מה-body, כמו ב-euromix_fetch_content_handler ב-PHP
-        let bodyParagraphs = '';
-        const pMatches = html.match(/<p[^>]*>([\s\S]*?)<\/p>/gi) || [];
-        const cleanParagraphs = pMatches
-            .map(p => decode(p.replace(/<[^>]*>/g, ' ')))
-            .filter(text => text.length >= 60);
-        if (cleanParagraphs.length > 0) {
-            bodyParagraphs = cleanParagraphs.slice(0, 3).join(' ');
-        }
-
-        const metaDesc = decode(ogDescMatch && ogDescMatch[1]);
-        // עדיפות לתקציר עשיר מהפסקאות אם הוא ארוך יותר ומשמעותי מה-meta description הקצר
-        const bestDescription = (bodyParagraphs && bodyParagraphs.length > metaDesc.length)
-            ? bodyParagraphs
-            : (metaDesc || bodyParagraphs);
-
-        return {
-            img: rawImg ? makeAbsoluteUrl(rawImg, url) : '',
-            description: bestDescription.substring(0, 600),
-            title: decode(ogTitleMatch && ogTitleMatch[1]),
-            ok: true
-        };
+        return extract(html, url);
     } catch (e) {
         if (e.response?.status === 403) {
             console.warn(`⚠️ fetchPageMeta 403 (blocked by WAF) for ${url}`);
@@ -257,7 +218,8 @@ function sourceLanguage(text) {
     const value = String(text || '');
     if (!value) return '';
     if (/[\u0590-\u05FF]/.test(value)) return 'he';
-    if (/[A-Za-z]/.test(value)) return 'en';
+    // Latin script does not identify English. Let Google auto-detect all
+    // non-Hebrew source languages rather than saving untranslated source text.
     return '';
 }
 
@@ -274,9 +236,6 @@ async function hydrateArticle(article) {
 
     const titleLang = sourceLanguage(sourceTitle);
     const summaryLang = sourceLanguage(sourceSummary);
-    if (!titleLang || !summaryLang) {
-        throw new Error('could not identify source language');
-    }
 
     // Translate serially to avoid request bursts. Source-language values are
     // reused, eliminating needless Google calls in that direction.
@@ -285,7 +244,10 @@ async function hydrateArticle(article) {
     const summaryHe = summaryLang === 'he' ? sourceSummary : await translateText(sourceSummary, 'he');
     const summaryEn = summaryLang === 'en' ? sourceSummary : await translateText(sourceSummary, 'en');
 
-    if (translationCircuitOpen || !titleHe || !titleEn || !summaryHe || !summaryEn) {
+    if (translationCircuitOpen || !usable(titleHe, 3) || !usable(titleEn, 3)
+        || !usable(summaryHe, 40) || !usable(summaryEn, 40)
+        || !/[\u0590-\u05FF]/.test(titleHe) || !/[\u0590-\u05FF]/.test(summaryHe)
+        || !/[A-Za-z]/.test(titleEn) || !/[A-Za-z]/.test(summaryEn)) {
         throw new Error(translationCircuitOpen ? 'translation circuit is open' : 'translation incomplete');
     }
 

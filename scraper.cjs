@@ -143,7 +143,7 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 // ==========================================
 
 // A 429 means the unofficial Google endpoint is rate-limiting this run. Keep
-// the breaker in memory so no later article can be persisted with partial text.
+// the breaker in memory to stop Google requests; source-only partials may persist.
 let translationCircuitOpen = false;
 
 async function translateText(text, targetLang) {
@@ -245,14 +245,11 @@ async function hydrateArticlesBatch(articles) {
         } catch (e) {
             console.warn(`   ⚠️ Hydration failed for ${article.link}: ${e.message}`);
         }
-        if (translationCircuitOpen) {
-            console.warn('⚠️ Stopping hydration because the translation circuit is open. Remaining candidates are deferred.');
-            break;
-        }
         await sleep(HYDRATE_DELAY_MS);
     }
 
-    // Failures and deferred candidates deliberately return no record. They have
+    if (translationCircuitOpen) console.warn('⚠️ Google translations paused; source extraction continued within the run limit. Incomplete articles are marked partial.');
+    // Source failures and over-limit candidates deliberately return no record. They have
     // no persistence side effect and will be rediscovered in a later run.
     return hydrated;
 }

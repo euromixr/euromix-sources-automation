@@ -11,8 +11,9 @@ async function enrich(article, { fetchMeta, translate, circuitOpen }) {
     const sourceSummary = usable(meta.description) ? meta.description : (usable(article.sourceSummary) ? article.sourceSummary : '');
     let originLang = article.originLang || '';
     async function tx(text, lang, previous) {
-        if (!text || circuitOpen()) return '';
+        if (!text) return '';
         if (previous && usable(previous, 3) && (lang === 'he' ? /[\u0590-\u05ff]/.test(previous) : /[A-Za-z]/.test(previous))) return previous;
+        if (circuitOpen()) return '';
         const result = await translate(text, lang);
         if (result.lang) originLang = result.lang === 'iw' ? 'he' : result.lang;
         return result.text || '';
@@ -23,8 +24,8 @@ async function enrich(article, { fetchMeta, translate, circuitOpen }) {
     const titleEn = await tx(title, 'en', sameTitle && article.titleEn);
     const summaryHe = await tx(sourceSummary, 'he', sameSummary && article.summaryHe);
     const summaryEn = await tx(sourceSummary, 'en', sameSummary && article.summaryEn);
-    // Keep the agreed 429 rule: no partial write caused by rate limiting.
-    if (circuitOpen()) throw new Error('Translation circuit open; candidate deferred');
+    // An open circuit defers translations only. Source extraction and valid
+    // previously obtained translations remain available for partial persistence.
     const validHe = (s, min) => usable(s, min) && /[\u0590-\u05ff]/.test(s);
     const validEn = (s, min) => usable(s, min) && /[A-Za-z]/.test(s);
     const complete = validHe(titleHe, 3) && validEn(titleEn, 3) && validHe(summaryHe, 40) && validEn(summaryEn, 40);

@@ -2,6 +2,7 @@ const admin = require("firebase-admin");
 const axios = require('axios');
 const Parser = require('rss-parser');
 const { extract, usable } = require('./content-extractor.cjs');
+const { enrich, patchFields } = require('./enrichment.cjs');
 
 const APP_ID = 'euromix-pro-v4-wp';
 const MAX_AGE_HOURS = 24;           // 24 שעות ייבוא
@@ -146,7 +147,7 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 let translationCircuitOpen = false;
 
 async function translateText(text, targetLang) {
-    if (!text || translationCircuitOpen) return '';
+    if (!text || translationCircuitOpen) return { text: '', lang: '' };
     try {
         const res = await axios.get('https://translate.googleapis.com/translate_a/single', {
             params: { client: 'gtx', sl: 'auto', tl: targetLang, dt: 't', q: text },
@@ -155,7 +156,7 @@ async function translateText(text, targetLang) {
         });
         const json = res.data;
         if (Array.isArray(json) && Array.isArray(json[0])) {
-            return json[0].map(part => (Array.isArray(part) ? part[0] : '')).join('').trim();
+            return { text: json[0].map(part => (Array.isArray(part) ? part[0] : '')).join('').trim(), lang: typeof json[2] === 'string' ? json[2] : '' };
         }
     } catch (e) {
         if (e.response?.status === 429) {
@@ -164,7 +165,7 @@ async function translateText(text, targetLang) {
         }
         console.warn(`⚠️ Translate(${targetLang}) failed for "${String(text).substring(0, 40)}...": ${e.message}`);
     }
-    return '';
+    return { text: '', lang: '' };
 }
 
 function isBlockedHost(url) {
@@ -224,50 +225,8 @@ function sourceLanguage(text) {
 }
 
 async function hydrateArticle(article) {
-    const meta = await fetchPageMeta(article.link);
-    await sleep(200);
-
-    const sourceTitle = String(meta.title || '').trim();
-    const sourceSummary = String(meta.description || '').trim().substring(0, 600);
-    const sourceImg = String(meta.img || '').trim();
-    if (!meta.ok || !sourceTitle || !sourceSummary || !sourceImg) {
-        throw new Error('source page did not provide title, summary, and image');
-    }
-
-    const titleLang = sourceLanguage(sourceTitle);
-    const summaryLang = sourceLanguage(sourceSummary);
-
-    // Translate serially to avoid request bursts. Source-language values are
-    // reused, eliminating needless Google calls in that direction.
-    const titleHe = titleLang === 'he' ? sourceTitle : await translateText(sourceTitle, 'he');
-    const titleEn = titleLang === 'en' ? sourceTitle : await translateText(sourceTitle, 'en');
-    const summaryHe = summaryLang === 'he' ? sourceSummary : await translateText(sourceSummary, 'he');
-    const summaryEn = summaryLang === 'en' ? sourceSummary : await translateText(sourceSummary, 'en');
-
-    if (translationCircuitOpen || !usable(titleHe, 3) || !usable(titleEn, 3)
-        || !usable(summaryHe, 40) || !usable(summaryEn, 40)
-        || !/[\u0590-\u05FF]/.test(titleHe) || !/[\u0590-\u05FF]/.test(summaryHe)
-        || !/[A-Za-z]/.test(titleEn) || !/[A-Za-z]/.test(summaryEn)) {
-        throw new Error(translationCircuitOpen ? 'translation circuit is open' : 'translation incomplete');
-    }
-
-    return {
-        ...article,
-        title: sourceTitle,
-        snippet: sourceSummary,
-        img: sourceImg,
-        sourceSummary,
-        titleHe,
-        titleEn,
-        snippetHe: summaryHe,
-        snippetEn: summaryEn,
-        summaryHe,
-        summaryEn,
-        translationComplete: true,
-        autoTranslated: true,
-    };
+    return enrich(article, { fetchMeta: fetchPageMeta, translate: translateText, circuitOpen: () => translationCircuitOpen });
 }
-
 async function hydrateArticlesBatch(articles) {
     const toHydrate = articles.slice(0, MAX_HYDRATE_PER_RUN);
     const rest = articles.slice(MAX_HYDRATE_PER_RUN);
@@ -399,6 +358,16 @@ async function run() {
         // ==========================================
         const articlesCollection = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('articles');
         let newArticles = [];
+        const partialRefs = new Map();
+        const partialSnapshot = await articlesCollection.where('enrichmentState', '==', 'partial').limit(MAX_HYDRATE_PER_RUN).get();
+        const retryArticles = partialSnapshot.docs.filter(doc => {
+            const a = doc.data();
+            return a.status === 'new' && !a.isDeleted && !a.translationComplete && new Date(a.pubDate) >= cutoffTime;
+        }).map(doc => {
+            const a = doc.data();
+            partialRefs.set(a.link, doc.ref);
+            return a;
+        });
 
         if (recentArticles.length > 0) {
             const linksToCheck = recentArticles.map(a => a.link);
@@ -420,11 +389,12 @@ async function run() {
         // ==========================================
         console.log("🔍 Checking duplicates against WordPress Database...");
         let wpExistingLinks = new Set();
+        const wpItems = new Map();
         try {
             const wpResponse = await axios.get(`${WP_API_ROOT}/euromix/v1/get-source-items`);
             if (Array.isArray(wpResponse.data)) {
                 wpResponse.data.forEach(item => {
-                    if (item.link) wpExistingLinks.add(item.link);
+                    if (item.link) { wpExistingLinks.add(item.link); wpItems.set(item.link, item); }
                 });
             }
         } catch (e) {
@@ -440,7 +410,7 @@ async function run() {
         // A candidate must be new in both stores. Existing articles receive no
         // enrichment and no article writes.
         const newWPLinks = new Set(newWPArticles.map(a => a.link));
-        const allNewUnique = newArticles.filter(a => newWPLinks.has(a.link));
+        const allNewUnique = [...retryArticles, ...newArticles.filter(a => newWPLinks.has(a.link))];
 
         let hydratedMap = new Map();
         if (allNewUnique.length > 0) {
@@ -452,9 +422,9 @@ async function run() {
             console.log("👌 No new unique articles to hydrate.");
         }
 
-        const completedFirestoreArticles = newArticles.map(article => hydratedMap.get(article.link)).filter(Boolean);
-        const completedWordPressArticles = newWPArticles.map(article => hydratedMap.get(article.link)).filter(Boolean);
-        console.log(`✅ Quality gate passed for ${hydratedMap.size} articles; incomplete and deferred candidates will not be written.`);
+        const completedFirestoreArticles = [...hydratedMap.values()];
+        const completedWordPressArticles = [...hydratedMap.values()];
+        console.log(`✅ Prepared ${[...hydratedMap.values()].filter(a => a.translationComplete).length} complete and ${[...hydratedMap.values()].filter(a => !a.translationComplete).length} partial articles.`);
 
         // ==========================================
         // שמירה ל-Firestore
@@ -462,6 +432,13 @@ async function run() {
         if (completedFirestoreArticles.length > 0) {
             const batch = db.batch();
             completedFirestoreArticles.forEach(finalArticle => {
+                const existingRef = partialRefs.get(finalArticle.link);
+                if (existingRef) {
+                    const original = retryArticles.find(a => a.link === finalArticle.link);
+                    const updates = patchFields(finalArticle);
+                    if (JSON.stringify(patchFields(original)) !== JSON.stringify(updates)) batch.update(existingRef, updates);
+                    return;
+                }
                 const docRef = articlesCollection.doc();
                 batch.set(docRef, {
                     ...finalArticle,
@@ -471,8 +448,8 @@ async function run() {
                     publishedSite: false,
                     publishedSocialHe: false,
                     publishedSocialEn: false,
-                    translationComplete: true,
-                    autoTranslated: true,
+                    translationComplete: finalArticle.translationComplete,
+                    autoTranslated: finalArticle.autoTranslated,
                     assignedTo: null,
                     isCustom: false,
                     hasCountedWriting: false,
@@ -480,7 +457,7 @@ async function run() {
                 });
             });
             await batch.commit();
-            console.log(`💾 Saved ${completedFirestoreArticles.length} complete articles to Firestore.`);
+            console.log(`💾 Firestore persistence finished; unchanged partial records were skipped.`);
         } else {
             console.log("👌 No complete new articles for Firestore.");
         }
@@ -492,6 +469,19 @@ async function run() {
             let wpSavedCount = 0;
             for (const finalArticle of completedWordPressArticles) {
                 try {
+                    const existingWP = wpItems.get(finalArticle.link);
+                    if (existingWP) {
+                        if (existingWP.translationComplete || existingWP.status !== 'new' || existingWP.isDeleted) continue;
+                        // Only explicitly tracked Firestore partials can reach this path.
+                        // Preserve all editorial fields in the mirror.
+                        const updates = patchFields(finalArticle);
+                        const res = await axios.post(`${WP_API_ROOT}/euromix/v1/update-source-item`, {
+                            ...updates, id: existingWP.id,
+                            autoRefreshMeta: { ...(existingWP.autoRefreshMeta || {}), enrichmentState: finalArticle.enrichmentState, originLang: finalArticle.originLang }
+                        }, { headers: { 'x-euromix-secret': EUROMIX_IMPORT_SECRET }, timeout: 15000 });
+                        if (res.data?.ok) wpSavedCount++;
+                        continue;
+                    }
                     const res = await axios.post(`${WP_API_ROOT}/euromix/v1/import-source-item`, {
                         ...finalArticle,
                         status: 'new',
@@ -499,8 +489,9 @@ async function run() {
                         publishedSite: false,
                         publishedSocialHe: false,
                         publishedSocialEn: false,
-                        translationComplete: true,
-                        autoTranslated: true,
+                        translationComplete: finalArticle.translationComplete,
+                        autoTranslated: finalArticle.autoTranslated,
+                        autoRefreshMeta: { enrichmentState: finalArticle.enrichmentState, originLang: finalArticle.originLang },
                         assignedTo: null,
                         isCustom: false,
                         hasCountedWriting: false,
@@ -512,6 +503,11 @@ async function run() {
                         }
                     });
                     if (res.status === 200 && res.data.ok) {
+                        // The legacy importer stores base fields only. Complete the
+                        // mirror via its supported update endpoint using the returned ID.
+                        if (res.data.id) await axios.post(`${WP_API_ROOT}/euromix/v1/update-source-item`, {
+                            ...patchFields(finalArticle), id: res.data.id
+                        }, { headers: { 'x-euromix-secret': EUROMIX_IMPORT_SECRET }, timeout: 15000 });
                         wpSavedCount++;
                     }
                 } catch (err) {

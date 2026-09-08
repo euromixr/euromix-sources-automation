@@ -3,6 +3,16 @@ const assert = require('node:assert/strict');
 const { enrich, patchFields } = require('./enrichment.cjs');
 const fs = require('node:fs');
 const vm = require('node:vm');
+test('WordPress failure handler logs original error without throwing', () => {
+    const code = fs.readFileSync(require.resolve('./scraper.cjs'), 'utf8');
+    const statement = code.split('\n').find(line => line.includes('Error saving article to WordPress'));
+    const messages = [];
+    vm.runInNewContext(statement, { finalArticle: { link: 'https://example.com/story' },
+        err: new Error('Request failed with status code 403'), console: { error: s => messages.push(s) } });
+    assert.equal(messages.length, 1);
+    assert.match(messages[0], /403/);
+    assert.match(messages[0], /example.com\/story/);
+});
 const article = { title: 'Festival news today', link: 'https://example.com/story', img: 'https://example.com/img.jpg' };
 const he = 'זוהי כתבה על מופע מוזיקה חדש שבו ישתתפו זמרים רבים ויציגו שירים חדשים בפני הקהל.';
 const en = 'This news story describes a new music concert featuring performers and their latest songs for the audience.';

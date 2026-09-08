@@ -508,7 +508,7 @@ async function run() {
                         wpSavedCount++;
                     }
                 } catch (err) {
-                    console.error(`⚠️ Error saving article to WordPress (${article.link}): ${err.message}`);
+                    console.error(`⚠️ Error saving article to WordPress (${finalArticle.link}): ${err.message}`);
                 }
             }
             console.log(`💾 Saved ${wpSavedCount} hydrated articles directly to WordPress Table.`);

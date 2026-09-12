@@ -3,6 +3,8 @@ const axios = require('axios');
 const Parser = require('rss-parser');
 const { extract, usable } = require('./content-extractor.cjs');
 const { enrich, patchFields } = require('./enrichment.cjs');
+const { createTranslator } = require('./translation.cjs');
+const { selectRetries } = require('./completion-queue.cjs');
 
 const APP_ID = 'euromix-pro-v4-wp';
 const MAX_AGE_HOURS = 24;           // 24 שעות ייבוא
@@ -144,30 +146,7 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 // A 429 means the unofficial Google endpoint is rate-limiting this run. Keep
 // the breaker in memory to stop Google requests; source-only partials may persist.
-let translationCircuitOpen = false;
-
-async function translateText(text, targetLang) {
-    if (!text || translationCircuitOpen) return { text: '', lang: '' };
-    try {
-        const res = await axios.get('https://translate.googleapis.com/translate_a/single', {
-            params: { client: 'gtx', sl: 'auto', tl: targetLang, dt: 't', q: text },
-            timeout: 10000,
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36' }
-        });
-        const json = res.data;
-        if (Array.isArray(json) && Array.isArray(json[0])) {
-            return { text: json[0].map(part => (Array.isArray(part) ? part[0] : '')).join('').trim(), lang: typeof json[2] === 'string' ? json[2] : '' };
-        }
-    } catch (e) {
-        if (e.response?.status === 429) {
-            translationCircuitOpen = true;
-            console.warn('⚠️ Google Translate returned 429; translation circuit is open for the rest of this run.');
-        }
-        console.warn(`⚠️ Translate(${targetLang}) failed for "${String(text).substring(0, 40)}...": ${e.message}`);
-    }
-    return { text: '', lang: '' };
-}
-
+const translator = createTranslator({ axios, root: WP_API_ROOT, sleep });
 function isBlockedHost(url) {
     try {
         const host = new URL(url).hostname.replace(/^www\./, '');
@@ -225,7 +204,7 @@ function sourceLanguage(text) {
 }
 
 async function hydrateArticle(article) {
-    return enrich(article, { fetchMeta: fetchPageMeta, translate: translateText, circuitOpen: () => translationCircuitOpen });
+    return enrich(article, { fetchMeta: fetchPageMeta, translate: translator.translate, circuitOpen: translator.circuitOpen });
 }
 async function hydrateArticlesBatch(articles) {
     const toHydrate = articles.slice(0, MAX_HYDRATE_PER_RUN);
@@ -248,7 +227,7 @@ async function hydrateArticlesBatch(articles) {
         await sleep(HYDRATE_DELAY_MS);
     }
 
-    if (translationCircuitOpen) console.warn('⚠️ Google translations paused; source extraction continued within the run limit. Incomplete articles are marked partial.');
+    if (translator.circuitOpen()) console.warn('⚠️ Translation routes paused; source extraction continued. Incomplete articles are marked partial.');
     // Source failures and over-limit candidates deliberately return no record. They have
     // no persistence side effect and will be rediscovered in a later run.
     return hydrated;
@@ -356,11 +335,8 @@ async function run() {
         const articlesCollection = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('articles');
         let newArticles = [];
         const partialRefs = new Map();
-        const partialSnapshot = await articlesCollection.where('enrichmentState', '==', 'partial').limit(MAX_HYDRATE_PER_RUN).get();
-        const retryArticles = partialSnapshot.docs.filter(doc => {
-            const a = doc.data();
-            return a.status === 'new' && !a.isDeleted && !a.translationComplete && new Date(a.pubDate) >= cutoffTime;
-        }).map(doc => {
+        const partialSnapshot = await articlesCollection.where('enrichmentState', '==', 'partial').get();
+        const retryArticles = selectRetries(partialSnapshot.docs, 20).map(doc => {
             const a = doc.data();
             partialRefs.set(a.link, doc.ref);
             return a;
@@ -408,6 +384,7 @@ async function run() {
         // enrichment and no article writes.
         const newWPLinks = new Set(newWPArticles.map(a => a.link));
         const allNewUnique = [...retryArticles, ...newArticles.filter(a => newWPLinks.has(a.link))];
+        console.log(`Completion queue: ${retryArticles.length} retries, independent of the 24-hour import window; total processing cap ${MAX_HYDRATE_PER_RUN}.`);
 
         let hydratedMap = new Map();
         if (allNewUnique.length > 0) {
@@ -426,19 +403,23 @@ async function run() {
         // ==========================================
         // שמירה ל-Firestore
         // ==========================================
-        if (completedFirestoreArticles.length > 0) {
+        if (completedFirestoreArticles.length > 0 || retryArticles.length > 0) {
             const batch = db.batch();
+            for (const attempted of retryArticles) {
+                if (!hydratedMap.has(attempted.link)) batch.update(partialRefs.get(attempted.link), { enrichmentAttemptAt: Date.now() });
+            }
             completedFirestoreArticles.forEach(finalArticle => {
                 const existingRef = partialRefs.get(finalArticle.link);
                 if (existingRef) {
-                    const original = retryArticles.find(a => a.link === finalArticle.link);
                     const updates = patchFields(finalArticle);
-                    if (JSON.stringify(patchFields(original)) !== JSON.stringify(updates)) batch.update(existingRef, updates);
+                    // Rotate attempted partials so repeated failures cannot monopolize the queue.
+                    batch.update(existingRef, { ...updates, enrichmentAttemptAt: Date.now() });
                     return;
                 }
                 const docRef = articlesCollection.doc();
                 batch.set(docRef, {
                     ...finalArticle,
+                    enrichmentAttemptAt: Date.now(),
                     createdAt: admin.firestore.FieldValue.serverTimestamp(),
                     status: 'new',
                     flagged: false,
@@ -454,7 +435,7 @@ async function run() {
                 });
             });
             await batch.commit();
-            console.log(`💾 Firestore persistence finished; unchanged partial records were skipped.`);
+            console.log(`💾 Firestore persistence finished: ${completedFirestoreArticles.filter(a => !partialRefs.has(a.link)).length} new articles; ${retryArticles.length} completion attempts recorded.`);
         } else {
             console.log("👌 No complete new articles for Firestore.");
         }

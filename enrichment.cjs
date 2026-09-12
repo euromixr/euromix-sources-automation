@@ -4,7 +4,10 @@ const patchFields = article => Object.fromEntries(FIELDS.filter(k => article[k] 
 const httpImage = value => { try { return /^https?:$/.test(new URL(value).protocol); } catch { return false; } };
 
 async function enrich(article, { fetchMeta, translate, circuitOpen }) {
-    const meta = await fetchMeta(article.link);
+    // Completion can translate an already clean source without fetching again.
+    const meta = usable(article.sourceSummary) && usable(article.title, 3) && httpImage(article.img)
+        ? { title: article.title, img: article.img, description: article.sourceSummary }
+        : await fetchMeta(article.link);
     const title = usable(meta.title, 3) ? meta.title : article.title;
     const img = httpImage(meta.img) ? meta.img : article.img;
     if (!usable(title, 3) || !httpImage(img)) throw new Error('No usable source title and image');

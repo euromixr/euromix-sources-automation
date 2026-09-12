@@ -60,7 +60,7 @@ test('actual batch loop continues after 429 and enforces 40-candidate cap', asyn
     const batchCode = code.slice(code.indexOf('async function hydrateArticlesBatch('), code.indexOf('async function run()'));
     let calls = 0;
     const context = vm.createContext({ MAX_HYDRATE_PER_RUN: 40, HYDRATE_DELAY_MS: 0,
-        translationCircuitOpen: true, console: { log() {}, warn() {} }, sleep: async () => {},
+        translator: { circuitOpen: () => true }, console: { log() {}, warn() {} }, sleep: async () => {},
         hydrateArticle: async a => { calls++; return { ...a, enrichmentState: 'partial' }; } });
     vm.runInContext(batchCode, context);
     const results = await context.hydrateArticlesBatch(Array.from({ length: 45 }, (_, i) => ({ ...article, link: article.link + i })));

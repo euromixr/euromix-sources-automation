@@ -22,6 +22,7 @@ function createTranslator({ axios, root, sleep, log = console.warn }) {
                     result.text = String(result.text || '').trim(); result.lang = normalize(result.lang);
                     const copied = result.text.toLowerCase() === text.trim().toLowerCase();
                     if (valid(result.text, target) && (!copied || result.lang === target)) return result;
+                    log(`Translation route ${route}: invalid translation response (attempt ${attempt + 1}/2).`);
                 } catch (error) {
                     const status = error.response?.status;
                     const upstream429 = /\b429\b/.test(String(error.response?.data?.error || ''));
@@ -31,7 +32,13 @@ function createTranslator({ axios, root, sleep, log = console.warn }) {
                         break;
                     }
                     // Network/5xx: one delayed retry, then try the next route.
+                    log(`Translation route ${route}: ${status || 'network/timeout'} (attempt ${attempt + 1}/2).`);
                 }
+            }
+            // A failed route must not spend another two timeouts on every field.
+            if (!blocked[route]) {
+                blocked[route] = true;
+                log(`Translation route ${route} paused after two unsuccessful attempts.`);
             }
         }
         return { text: '', lang: '' };

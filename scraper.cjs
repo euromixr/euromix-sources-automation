@@ -14,7 +14,7 @@ const MAX_HYDRATE_PER_RUN = 40;     // מגבלת hydration לריצה (למנו
 const HYDRATE_DELAY_MS = 500;       // delay בין כתבות ל-rate limiting
 
 // הגדרות WordPress API (ייקרא מתוך Environment Variables של GitHub Actions במידה וקיים)
-const WP_API_ROOT = process.env.WP_API_ROOT || "https://euro-mix.co.il/wp-json";
+const WP_API_ROOT = process.env.WP_API_ROOT || "https://www.euromix.co.il/wp-json";
 const EUROMIX_IMPORT_SECRET = process.env.EUROMIX_IMPORT_SECRET || "my-test-secret-123";
 
 // Cleanup thresholds mirrored from Firestore, applied to WordPress source-items table

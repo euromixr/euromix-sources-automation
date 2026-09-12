@@ -5,6 +5,12 @@ const { selectRetries } = require('./completion-queue.cjs');
 const { enrich } = require('./enrichment.cjs');
 const he = 'הזמרת תופיע בפסטיבל המוזיקה עם שירים חדשים בפני הקהל הרחב בעיר בסוף השבוע.';
 const en = 'The singer will perform new songs at the music festival for audiences visiting the city this weekend.';
+test('persistent 502 stops after two attempts per route across all articles', async () => {
+    let calls = 0;
+    const t = createTranslator({ axios: { get: async () => { calls++; throw error(502); } }, root: 'https://example.com', sleep: async () => {}, log() {} });
+    await t.translate(en, 'he'); await t.translate(en, 'he');
+    assert.equal(calls, 4); assert.equal(t.circuitOpen(), true);
+});
 const error = (status, msg = '') => Object.assign(new Error('request failed'), { response: { status, data: { error: msg } } });
 test('WordPress success does not call direct Google', async () => {
     const calls = [];

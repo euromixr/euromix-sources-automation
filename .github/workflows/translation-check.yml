@@ -1,0 +1,34 @@
+name: Translation Check
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Test one Google translation
+        shell: bash
+        run: |
+          curl --silent --show-error \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --dump-header response-headers.txt \
+            --output response-body.txt \
+            --write-out '\nHTTP_STATUS:%{http_code}\nDURATION:%{time_total}s\n' \
+            --get 'https://translate.googleapis.com/translate_a/single' \
+            --data-urlencode 'client=gtx' \
+            --data-urlencode 'sl=auto' \
+            --data-urlencode 'tl=iw' \
+            --data-urlencode 'dt=t' \
+            --data-urlencode 'q=The singer will perform tomorrow.'
+
+          echo '--- Response status and retry guidance ---'
+          grep -iE '^(HTTP/|retry-after:|content-type:)' response-headers.txt || true
+
+          echo '--- Response body (first 2000 bytes) ---'
+          head -c 2000 response-body.txt
+          echo

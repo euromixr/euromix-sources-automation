@@ -2,8 +2,18 @@ name: EuroMix Scraper
 
 on:
   schedule:
-    - cron: '17 * * * *'  # כל שעה
+    - cron: '0 5-23/2 * * *'
+      timezone: 'Asia/Jerusalem'
   workflow_dispatch:
+    inputs:
+      slot:
+        description: 'Optional automation slot in Israel time (YYYY-MM-DD-HH). Leave blank for manual scans.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   scrape:
@@ -28,7 +38,59 @@ jobs:
           node --check scraper.cjs
           node --test *.test.cjs
 
+      - name: Check Israel hours and skip duplicate automatic scans
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SLOT: ${{ inputs.slot }}
+        shell: python
+        run: |
+          import datetime as dt, json, os, urllib.request
+          from zoneinfo import ZoneInfo
+          zone = ZoneInfo('Asia/Jerusalem')
+          def slot(at):
+              local = at.astimezone(zone)
+              if 1 <= local.hour < 5:
+                  return ''
+              start = local - dt.timedelta(hours=(local.hour + 1) % 2)
+              return start.strftime('%Y-%m-%d-%H')
+
+          def api(path):
+              req = urllib.request.Request(os.environ['GITHUB_API_URL'] + '/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/' + path,
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN']})
+              with urllib.request.urlopen(req, timeout=15) as res:
+                  return json.load(res)
+
+          def allowed():
+              current = slot(dt.datetime.now(zone))
+              if not current:
+                  print('Quiet hours in Israel')
+                  return False
+              expected = os.environ.get('EXPECTED_SLOT','')
+              if expected and expected != current:
+                  print('Expired scheduled request')
+                  return False
+              if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' and not expected:
+                  return True
+              runs = api('workflows/scrape.yml/runs?branch=main&per_page=30')['workflow_runs']
+              for run in runs:
+                  if str(run['id']) == os.environ['GITHUB_RUN_ID'] or run['status'] != 'completed':
+                      continue
+                  end = dt.datetime.fromisoformat(run['updated_at'].replace('Z','+00:00'))
+                  if slot(end) != current:
+                      continue
+                  for job in api('runs/' + str(run['id']) + '/jobs')['jobs']:
+                      for step in job.get('steps',[]):
+                          if step['name'] == 'Run Scraper' and step['conclusion'] == 'success':
+                              print('Scan already completed in this slot',current)
+                              return False
+              return slot(dt.datetime.now(zone)) == current
+
+          with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+              print('run=' + str(allowed()).lower(), file=output)
+
       - name: Run Scraper
+        if: steps.gate.outputs.run == 'true'
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           WP_API_ROOT: ${{ secrets.WP_API_ROOT }}

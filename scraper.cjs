@@ -4,10 +4,17 @@ const Parser = require('rss-parser');
 const { extract, usable } = require('./content-extractor.cjs');
 const { enrich, patchFields } = require('./enrichment.cjs');
 const { createTranslator } = require('./translation.cjs');
-const { selectRetries } = require('./completion-queue.cjs');
+const {planIntake,record,changed,due}=require('./intake.cjs');
+const metrics={reads:0,queries:0,articleWrites:0,deletes:0,emptyFeeds:[]};
+async function read(query) {
+    const snap=await query.get();
+    metrics.reads+=Math.max(1,snap.size);
+    metrics.queries++;
+    return snap.docs;
+}
 
 const APP_ID = 'euromix-pro-v4-wp';
-const MAX_AGE_HOURS = 24;           // 24 שעות ייבוא
+const MAX_AGE_HOURS = 48;
 const KEEP_WORK_DAYS = 30;          // כתבות בתהליך - 30 יום
 const KEEP_NEW_HOURS = 48;          // כתבות new - 48 שעות
 const MAX_HYDRATE_PER_RUN = 40;     // מגבלת hydration לריצה (למנוע ריצה ארוכה מדי)
@@ -15,7 +22,8 @@ const HYDRATE_DELAY_MS = 500;       // delay בין כתבות ל-rate limiting
 
 // הגדרות WordPress API (ייקרא מתוך Environment Variables של GitHub Actions במידה וקיים)
 const WP_API_ROOT = process.env.WP_API_ROOT || "https://www.euromix.co.il/wp-json";
-const EUROMIX_IMPORT_SECRET = process.env.EUROMIX_IMPORT_SECRET || "my-test-secret-123";
+const EUROMIX_IMPORT_SECRET = process.env.EUROMIX_IMPORT_SECRET;
+if (!EUROMIX_IMPORT_SECRET) console.warn('Missing EUROMIX_IMPORT_SECRET, WordPress writes disabled');
 
 // Cleanup thresholds mirrored from Firestore, applied to WordPress source-items table
 const WP_KEEP_NEW_HOURS = KEEP_NEW_HOURS; // status 'new' -> delete after 48h
@@ -131,7 +139,7 @@ function initFirebase() {
         }
         return admin.firestore();
     } catch (error) {
-        console.error("❌ Error parsing service account:", error.message);
+        console.error("Invalid Firebase credentials");
         process.exit(1);
     }
 }
@@ -208,11 +216,6 @@ async function hydrateArticle(article) {
 }
 async function hydrateArticlesBatch(articles) {
     const toHydrate = articles.slice(0, MAX_HYDRATE_PER_RUN);
-    const rest = articles.slice(MAX_HYDRATE_PER_RUN);
-
-    if (rest.length > 0) {
-        console.log(`ℹ️ Hydrating first ${toHydrate.length} articles this run; ${rest.length} deferred candidates will wait for the next run.`);
-    }
 
     const hydrated = [];
     for (let i = 0; i < toHydrate.length; i++) {
@@ -239,7 +242,6 @@ async function run() {
     console.log(`⏰ Importing articles from last ${MAX_AGE_HOURS} hours`);
 
     try {
-        await updateStatusTime();
 
         const parser = new Parser({
             headers: {
@@ -312,11 +314,12 @@ async function run() {
                     allArticles.push(...articles);
                     successCount++;
                 } else {
+                    metrics.emptyFeeds.push(successCount + failCount + 1);
                     successCount++;
                 }
             } catch (error) {
                 failCount++;
-                console.error(`❌ Feed error: ${error.message}`);
+                console.warn('Feed failed',successCount+failCount,new URL(feedUrl).host,error.code||String(error.message).match(/[45][0-9]{2}/)?.[0]||'parse');
             }
         }
 
@@ -328,94 +331,64 @@ async function run() {
         const cutoffTime = new Date(now.getTime() - (MAX_AGE_HOURS * 60 * 60 * 1000));
         const recentArticles = uniqueArticles.filter(article => new Date(article.pubDate) >= cutoffTime);
         console.log(`🔎 סינון: ${recentArticles.length} כתבות ב- ${MAX_AGE_HOURS} השעות האחרונות.`);
-
-        // ==========================================
-        // מנגנון 1: בדיקת כפילויות מול Firestore
-        // ==========================================
-        const articlesCollection = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('articles');
-        let newArticles = [];
-        const partialRefs = new Map();
-        const partialSnapshot = await articlesCollection.where('enrichmentState', '==', 'partial').get();
-        const retryArticles = selectRetries(partialSnapshot.docs, 20).map(doc => {
-            const a = doc.data();
-            partialRefs.set(a.link, doc.ref);
-            return a;
-        });
-
-        if (recentArticles.length > 0) {
-            const linksToCheck = recentArticles.map(a => a.link);
-            const existingLinks = new Set();
-
-            console.log(`🔍 Checking ${linksToCheck.length} links for duplicates in Firestore...`);
-            for (let i = 0; i < linksToCheck.length; i += 10) {
-                const batch = linksToCheck.slice(i, i + 10);
-                const snapshot = await articlesCollection.where('link', 'in', batch).select('link').get();
-                snapshot.docs.forEach(doc => existingLinks.add(doc.data().link));
-            }
-
-            newArticles = recentArticles.filter(a => !existingLinks.has(a.link));
-            console.log(`📦 Checked ${linksToCheck.length} links in Firestore, found ${newArticles.length} new articles`);
-        }
-
-        // ==========================================
-        // מנגנון 2: בדיקת כפילויות מול WordPress
-        // ==========================================
-        console.log("🔍 Checking duplicates against WordPress Database...");
-        let wpExistingLinks = new Set();
+        Object.assign(metrics,{failedFeeds:failCount,feeds:failCount+successCount,unique:uniqueArticles.length,recent:recentArticles.length});
+        if (!successCount) throw new Error('All feeds failed');
         const wpItems = new Map();
         try {
-            const wpResponse = await axios.get(`${WP_API_ROOT}/euromix/v1/get-source-items`);
-            if (Array.isArray(wpResponse.data)) {
-                wpResponse.data.forEach(item => {
-                    if (item.link) { wpExistingLinks.add(item.link); wpItems.set(item.link, item); }
-                });
-            }
-        } catch (e) {
-            console.warn("⚠️ WordPress read failed (CORS/Network), continuing with fallback database checks:", e.message);
+            const res = await axios.get(WP_API_ROOT+'/euromix/v1/get-source-items',{timeout:15000});
+            if (!Array.isArray(res.data)) throw new Error();
+            for (const item of res.data) if (item.link) wpItems.set(item.link,item);
+        } catch {
+            console.warn('WordPress unavailable, checking Firestore directly');
+            metrics.wpUnavailable = true;
         }
-
-        const newWPArticles = recentArticles.filter(a => !wpExistingLinks.has(a.link));
-        console.log(`📦 WordPress: Checked ${recentArticles.length} links, found ${newWPArticles.length} new articles.`);
-
-        // ==========================================
-        // Hydration: תרגום + תקציר + תמונה עבור כתבות חדשות
-        // ==========================================
-        // A candidate must be new in both stores. Existing articles receive no
-        // enrichment and no article writes.
-        const newWPLinks = new Set(newWPArticles.map(a => a.link));
-        const allNewUnique = [...retryArticles, ...newArticles.filter(a => newWPLinks.has(a.link))];
-        console.log(`Completion queue: ${retryArticles.length} retries, independent of the 24-hour import window; total processing cap ${MAX_HYDRATE_PER_RUN}.`);
+        const data = db.collection('artifacts').doc(APP_ID).collection('public').doc('data');
+        const articlesCollection = data.collection('articles');
+        const settings = data.collection('settings').doc('status');
+        const state = (await settings.get()).data()?.intakeV1 || {};
+        metrics.reads++;
+        const plan = await planIntake({collection:articlesCollection,wp:wpItems,state,articles:recentArticles,
+            docId:admin.firestore.FieldPath.documentId(),read,now:now.getTime(),limit:MAX_HYDRATE_PER_RUN});
+        const {incoming,retries:retryArticles,refs:partialRefs,checked,unverified,deferred}=plan;
+        Object.assign(metrics,{wpDuplicates:recentArticles.filter(a=>wpItems.has(a.link)).length,
+            checked,unverified,deferred,newAttempts:incoming.length,retries:retryArticles.length});
+        const allNewUnique = [...incoming,...retryArticles];
 
         let hydratedMap = new Map();
         if (allNewUnique.length > 0) {
-            console.log(`🌐 Starting hydration (translate + snippet + image) for ${allNewUnique.length} unique new articles...`);
-            const hydrated = await hydrateArticlesBatch(allNewUnique);
+            console.log(`🌐 Starting hydration (translate + snippet + image) for ${allNewUnique.length} candidates...`);
+            const hydrated = [...await hydrateArticlesBatch(incoming), ...await hydrateArticlesBatch(retryArticles)];
             hydrated.forEach(h => hydratedMap.set(h.link, h));
             console.log(`✅ Hydration finished for this run.`);
         } else {
             console.log("👌 No new unique articles to hydrate.");
         }
-
-        const completedFirestoreArticles = [...hydratedMap.values()];
-        const completedWordPressArticles = [...hydratedMap.values()];
-        console.log(`✅ Prepared ${[...hydratedMap.values()].filter(a => a.translationComplete).length} complete and ${[...hydratedMap.values()].filter(a => !a.translationComplete).length} partial articles.`);
-
-        // ==========================================
-        // שמירה ל-Firestore
-        // ==========================================
-        if (completedFirestoreArticles.length > 0 || retryArticles.length > 0) {
-            const batch = db.batch();
-            for (const attempted of retryArticles) {
-                if (!hydratedMap.has(attempted.link)) batch.update(partialRefs.get(attempted.link), { enrichmentAttemptAt: Date.now() });
-            }
-            completedFirestoreArticles.forEach(finalArticle => {
-                const existingRef = partialRefs.get(finalArticle.link);
-                if (existingRef) {
-                    const updates = patchFields(finalArticle);
-                    // Rotate attempted partials so repeated failures cannot monopolize the queue.
-                    batch.update(existingRef, { ...updates, enrichmentAttemptAt: Date.now() });
-                    return;
+        record(plan.next,allNewUnique,hydratedMap,Date.now());
+        metrics.failed=allNewUnique.length-hydratedMap.size;
+        metrics.complete=[...hydratedMap.values()].filter(a=>a.translationComplete).length;
+        metrics.partial=hydratedMap.size-metrics.complete;
+        const completedWordPressArticles=[];
+        const batch=db.batch();
+        let inserts=0;
+        for (const finalArticle of hydratedMap.values()) {
+                const existing=partialRefs.get(finalArticle.link);
+                if (existing) {
+                    const delta=changed(existing.data(),patchFields(finalArticle));
+                    if (!Object.keys(delta).length) continue;
+                    try {
+                        await existing.ref.update({...delta,enrichmentAttemptAt:Date.now()},{lastUpdateTime:existing.updateTime});
+                    } catch(err) {
+                        if (![5,9].includes(err.code)) throw err;
+                        console.warn('Concurrent edit, skipping retry');
+                        continue;
+                    }
+                    metrics.articleWrites++;
+                    completedWordPressArticles.push({...existing.data(),...delta});
+                    continue;
                 }
+                inserts++;
+                completedWordPressArticles.push(finalArticle);
+
                 const docRef = articlesCollection.doc();
                 batch.set(docRef, {
                     ...finalArticle,
@@ -433,17 +406,15 @@ async function run() {
                     hasCountedWriting: false,
                     isDeleted: false
                 });
-            });
-            await batch.commit();
-            console.log(`💾 Firestore persistence finished: ${completedFirestoreArticles.filter(a => !partialRefs.has(a.link)).length} new articles; ${retryArticles.length} completion attempts recorded.`);
-        } else {
-            console.log("👌 No complete new articles for Firestore.");
         }
+        if (inserts) await batch.commit();
+        metrics.articleWrites+=inserts;
+        metrics.inserted=inserts;
 
         // ==========================================
         // שמירה ל-WordPress Custom DB Table
         // ==========================================
-        if (completedWordPressArticles.length > 0) {
+        if (EUROMIX_IMPORT_SECRET && completedWordPressArticles.length > 0) {
             let wpSavedCount = 0;
             for (const finalArticle of completedWordPressArticles) {
                 try {
@@ -492,6 +463,7 @@ async function run() {
                     console.error(`⚠️ Error saving article to WordPress (${finalArticle.link}): ${err.message}`);
                 }
             }
+            metrics.wpSaved = wpSavedCount;
             console.log(`💾 Saved ${wpSavedCount} hydrated articles directly to WordPress Table.`);
 
             // עדכון מועד הסריקה האחרון בוורדפרס
@@ -501,21 +473,24 @@ async function run() {
                 });
             } catch (e) {}
         } else {
-            console.log("👌 No complete new articles for WordPress Database.");
+            console.log("No WordPress writes.");
         }
 
-        // ביצוע ניקוי חכם מקורי (Firestore)
-        await cleanupSmart();
+        plan.next.cleanedAt=state.cleanedAt||0;
+        if (due(state.cleanedAt,Date.now())) {
+            if (await cleanupSmart()) plan.next.cleanedAt=Date.now();
+            if (EUROMIX_IMPORT_SECRET) await cleanupWordPress();
+        }
+        await settings.set({lastScrape:admin.firestore.Timestamp.now(),intakeV1:plan.next},
+            {mergeFields:['lastScrape','intakeV1']});
+        metrics.statusWrites=1;
+        console.log('Run summary',JSON.stringify(metrics));
 
-        // ביצוע ניקוי חכם על טבלת ה-WordPress
-        await cleanupWordPress();
-
-        await updateStatusTime();
         console.log("🎉 Scraper finished successfully!");
 
     } catch (e) {
         console.error("❌ Error in run:", e.message);
-        console.error("Stack:", e.stack);
+        console.log("Failed run summary", JSON.stringify(metrics));
         process.exit(1);
     }
 }
@@ -525,67 +500,31 @@ async function cleanupSmart() {
     try {
         const articlesCollection = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('articles');
 
-        // 1. כתבות 'new' - מחיקה לאחר 48 שעות (קבוע KEEP_NEW_HOURS)
-        const allNew = await articlesCollection.where('status', '==', 'new').get();
-        console.log(`📊 ${allNew.size} articles with status 'new' checked for cleanup.`);
-
-        if (!allNew.empty) {
-            const batch = db.batch();
-            let deleteCount = 0;
-            const now = new Date();
-            const keepNewCutoff = new Date(now.getTime() - (KEEP_NEW_HOURS * 60 * 60 * 1000));
-
-            allNew.docs.forEach(doc => {
-                const data = doc.data();
-                const pubDate = data.pubDate ? new Date(data.pubDate) : new Date(0);
-
-                if (pubDate < keepNewCutoff) {
-                    batch.delete(doc.ref);
-                    deleteCount++;
+        for (const isNew of [true,false]) {
+            const field=isNew?'pubDate':'createdAt';
+            const cutoff=Date.now()-(isNew?KEEP_NEW_HOURS:KEEP_WORK_DAYS*24)*3600000;
+            let last;
+            const base=articlesCollection.where('status',isNew?'==':'!=','new').select(field,'status').limit(400);
+            do {
+                const docs=await read(last?base.startAfter(last):base);
+                const batch=db.batch();
+                let count=0;
+                for (const doc of docs) {
+                    const value=doc.data()[field];
+                    const time=value?.toMillis?.() ?? Date.parse(value);
+                    if (Number.isFinite(time) && time<cutoff) {
+                        batch.delete(doc.ref,{lastUpdateTime:doc.updateTime});
+                        count++;
+                    }
                 }
-            });
-
-            if (deleteCount > 0) {
-                await batch.commit();
-                console.log(`🗑️ Deleted ${deleteCount} 'new' articles older than ${KEEP_NEW_HOURS} hours.`);
-            } else {
-                console.log(`✅ No 'new' articles older than ${KEEP_NEW_HOURS} hours found.`);
-            }
+                if (count) {await batch.commit(); metrics.deletes+=count;}
+                last=docs.length===400?docs.at(-1):null;
+            } while(last);
         }
-
-        // 2. כתבות בתהליך (לא 'new') - מחיקה לאחר 30 יום (קבוע KEEP_WORK_DAYS)
-        console.log("🧹 Checking articles in process (not 'new') for cleanup...");
-        const allArticles = await articlesCollection.where('status', '!=', 'new').get();
-        console.log(`📊 ${allArticles.size} articles in process checked for cleanup.`);
-
-        if (!allArticles.empty) {
-            const workBatch = db.batch();
-            let workDeleteCount = 0;
-            const thirtyDaysAgo = new Date(Date.now() - (KEEP_WORK_DAYS * 24 * 60 * 60 * 1000));
-
-            allArticles.docs.forEach(doc => {
-                const data = doc.data();
-                const createdDate = data.createdAt ? data.createdAt.toDate() : new Date(0);
-
-                if (createdDate < thirtyDaysAgo) {
-                    workBatch.delete(doc.ref);
-                    workDeleteCount++;
-                }
-            });
-
-            if (workDeleteCount > 0) {
-                await workBatch.commit();
-                console.log(`🗑️ Deleted ${workDeleteCount} articles in process older than ${KEEP_WORK_DAYS} days.`);
-            } else {
-                console.log(`✅ No articles in process older than ${KEEP_WORK_DAYS} days found.`);
-            }
-        }
-
-        const totalCount = await articlesCollection.count().get();
-        console.log(`📊 Total articles in Firestore DB: ${totalCount.data().count}`);
-
-    } catch (error) {
-        console.error("⚠️ Cleanup error:", error.message);
+        return true;
+    } catch(error) {
+        console.warn('Cleanup failed',error.code);
+        return false;
     }
 }
 
@@ -606,15 +545,6 @@ async function cleanupWordPress() {
         }
     } catch (e) {
         console.warn("⚠️ WordPress cleanup failed (endpoint may be missing):", e.message);
-    }
-}
-
-async function updateStatusTime() {
-    try {
-        const settingsRef = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('settings').doc('status');
-        await settingsRef.set({ lastScrape: admin.firestore.Timestamp.now() }, { merge: true });
-    } catch (e) {
-        console.error("⚠️ Failed to update Firestore last scrape time:", e.message);
     }
 }
 

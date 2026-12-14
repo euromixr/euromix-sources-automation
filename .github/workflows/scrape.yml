@@ -2,7 +2,7 @@ name: EuroMix Scraper
 
 on:
   schedule:
-    - cron: '0 */2 * * *'  # כל שעתיים
+    - cron: '17 * * * *'  # כל שעה
   workflow_dispatch:
 
 jobs:
@@ -15,17 +15,18 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 22
 
       - name: Install dependencies
         run: |
-          npm install
-          npx playwright install chromium --with-deps
+          npm ci
+          node --check scraper.cjs
+          node --test *.test.cjs
 
       - name: Run Scraper
         env:
